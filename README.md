@@ -30,7 +30,8 @@ I would choose Python if the tool had to reuse one Tor client for several comman
 
 - **`-e` can fail open.** It only sets proxy environment variables. A program that ignores them connects directly, without Tor.
 - **Every run is a new Tor client.** No guard (entry relay) state is kept between runs, and `-c` does not change that. Use it for occasional commands, not in a loop.
-- **`torsocks` carries TCP only.** `ping` and other non-TCP traffic will not work, and it cannot wrap statically linked programs.
+- **`torsocks` carries TCP only.** `ping` and other non-TCP traffic will not work.
+- **Statically linked programs bypass Tor silently.** `torsocks` cannot hook them, so they connect from your real address and send DNS lookups in cleartext, with no warning. I confirmed this with a static `busybox wget`. `-e` helps only if the program honours proxy variables. Check with `file "$(command -v yourprogram)"` and look for `statically linked` or `static-pie linked`.
 - **Tor hides where you come from, not what you send.** Use HTTPS or SSH.
 - **`sh`, `show`, `on` and `off` are `torsocks` subcommands.** The script passes their full path so that `tor-run sh -c '...'` runs your shell.
 
