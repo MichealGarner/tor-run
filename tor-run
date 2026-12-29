@@ -103,7 +103,7 @@ if (( $# == 0 )); then
 fi
 
 # Verify required binaries are available in PATH
-required_cmds=(tor)
+required_cmds=(tor setsid)
 (( env_only == 0 )) && required_cmds+=(torsocks)
 
 for cmd in "${required_cmds[@]}"; do
@@ -141,8 +141,9 @@ if (( use_cache == 1 )); then
   tor_args+=(--CacheDirectory "${cache_dir}")
 fi
 
-# Start the Tor client in the background
-tor "${tor_args[@]}" >"${work_dir}/out" 2>&1 &
+# Start the Tor client in the background, in its own session so that Ctrl+C
+# reaches the target command only and Tor stays up for as long as it runs
+setsid tor "${tor_args[@]}" >"${work_dir}/out" 2>&1 &
 tor_pid=$!
 
 # Poll the notice log until Tor reaches 100% bootstrap or exceeds timeout
@@ -178,7 +179,9 @@ fi
 unset ALL_PROXY HTTP_PROXY HTTPS_PROXY NO_PROXY
 unset all_proxy http_proxy https_proxy no_proxy
 
-# Execute the target command; the EXIT trap still cleans up afterwards
+# Execute the target command; the EXIT trap still cleans up afterwards. Ctrl+C
+# is the command's business now, so report whatever status it ends with.
+trap ':' INT
 if (( env_only == 1 )); then
   # socks5h makes the proxy resolve DNS names, so lookups also go through Tor
   proxy_url="socks5h://127.0.0.1:${socks_port}"
@@ -186,6 +189,16 @@ if (( env_only == 1 )); then
     all_proxy="${proxy_url}" http_proxy="${proxy_url}" https_proxy="${proxy_url}" \
     "$@"
 else
+  # torsocks treats these words as its own subcommands, so pass a full path
+  case "$1" in
+    on | off | show | sh)
+      if ! target="$(command -v -- "$1")"; then
+        echo "tor-run: $1: command not found" >&2
+        exit 127
+      fi
+      set -- "${target}" "${@:2}"
+      ;;
+  esac
   torsocks -P "${socks_port}" "$@"
 fi
 exit $?

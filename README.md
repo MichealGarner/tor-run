@@ -10,6 +10,7 @@ Each run starts its own `tor` as your user, on a free port, waits until it has b
 - **Every run is a new Tor client.** No guard (entry relay) state is kept between runs, and `-c` does not change that. Use it for occasional commands, not in a loop.
 - **`torsocks` carries TCP only.** `ping` and other non-TCP traffic will not work, and it cannot wrap statically linked programs.
 - **Tor hides where you come from, not what you send.** Use HTTPS or SSH.
+- **`sh`, `show`, `on` and `off` are `torsocks` subcommands.** The script passes their full path so that `tor-run sh -c '...'` runs your shell.
 
 ## Install (Debian)
 
@@ -53,6 +54,7 @@ A command can return the same numbers, so read the message on stderr too.
 Debian 13 with Tor 0.4.9.15 and torsocks 2.5.0: `curl` and `wget` in the default mode, `curl` with `-e`, three runs at once with `-c`, and `TERM` and `kill -9` against the script.
 
 - With `-e`, `wget` rejects the `socks5h` address and Python's `urllib` fails; neither connected directly in testing. Python's `http.client` ignored the variables and did connect directly.
+- Ctrl+C reaches your command, not Tor, so a command that handles it keeps its connection.
 - `TERM` takes effect once the running command returns.
 - After `kill -9`, `tor` exits by itself but the temporary directory is left behind.
 
