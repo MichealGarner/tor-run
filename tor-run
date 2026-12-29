@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+#
+# tor-run: Execute a single command through an ephemeral, unprivileged Tor client.
+#
+# Usage:
+#   tor-run [-t seconds] [-c] [-e] [--] command [args...]
+#
+# Options:
+#   -t seconds  Bootstrap timeout in seconds (default: 90).
+#   -c          Use a persistent directory cache (~/.cache/tor-run) to speed up
+#               subsequent startups and reduce load on Tor directory authorities.
+#   -e          Set SOCKS5 proxy environment variables instead of using torsocks,
+#               for Go or static binaries. WARNING: a program that ignores these
+#               variables connects DIRECTLY, without Tor.
+#   -h          Display this help message and exit.
+
+# Treat undefined variables as errors (-u) and make a pipeline fail if any part
+# of it fails (-o pipefail). The script does not change the umask, because the
+# target command would inherit it; mktemp and chmod keep our files private.
+set -uo pipefail
+
+# Standard <sysexits.h> exit codes
+readonly EX_USAGE=64
+readonly EX_UNAVAILABLE=69
+readonly EX_SOFTWARE=70
+readonly EX_CANTCREAT=73
+readonly EX_TEMPFAIL=75
+
+# Default configuration
+timeout=90
+use_cache=0
+env_only=0
+work_dir=""
+tor_pid=""
+
+#######################################
+# Print usage instructions to stderr.
+#######################################
+usage() {
+  cat >&2 <<'EOF'
+Usage: tor-run [-t seconds] [-c] [-e] [--] command [args...]
+
+Options:
+  -t seconds  Bootstrap timeout in seconds (default: 90)
+  -c          Cache Tor network consensus in ~/.cache/tor-run for faster boots
+  -e          Use proxy env vars, not torsocks (programs ignoring them go DIRECT)
+  -h          Show this help message
+EOF
+}
+
+#######################################
+# Terminate background Tor daemon and wipe ephemeral workspace on exit.
+#######################################
+cleanup() {
+  if [[ -n "${tor_pid}" ]]; then
+    kill "${tor_pid}" 2>/dev/null || true
+    wait "${tor_pid}" 2>/dev/null || true
+  fi
+  if [[ -n "${work_dir}" && -d "${work_dir}" ]]; then
+    rm -rf "${work_dir}"
+  fi
+}
+
+# Parse command-line flags safely using getopts.
+# The leading ':' enables silent error reporting so we can format messages cleanly.
+while getopts ":t:ceh" opt; do
+  case "${opt}" in
+    t)
+      if [[ ! "${OPTARG}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "tor-run: -t requires a positive integer" >&2
+        exit "${EX_USAGE}"
+      fi
+      timeout="${OPTARG}"
+      ;;
+    c)
+      use_cache=1
+      ;;
+    e)
+      env_only=1
+      ;;
+    h)
+      usage
+      exit 0
+      ;;
+    :)
+      echo "tor-run: option -${OPTARG} requires an argument" >&2
+      usage
+      exit "${EX_USAGE}"
+      ;;
+    \?)
+      echo "tor-run: invalid option -${OPTARG}" >&2
+      usage
+      exit "${EX_USAGE}"
+      ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+# Ensure a target command was supplied after options
+if (( $# == 0 )); then
+  usage
+  exit "${EX_USAGE}"
+fi
+
+# Verify required binaries are available in PATH
+required_cmds=(tor)
+(( env_only == 0 )) && required_cmds+=(torsocks)
+
+for cmd in "${required_cmds[@]}"; do
+  if ! command -v "${cmd}" >/dev/null 2>&1; then
+    echo "tor-run: required dependency '${cmd}' is not installed" >&2
+    exit "${EX_UNAVAILABLE}"
+  fi
+done
+
+# Register signal traps before creating temporary resources
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# Create isolated temporary workspace
+work_dir="$(mktemp -d)" || exit "${EX_CANTCREAT}"
+
+# Create an empty config file so Tor ignores system-wide /etc/tor/torrc settings
+: > "${work_dir}/torrc"
+
+# Assemble Tor command arguments cleanly in an array
+tor_args=(
+  -f "${work_dir}/torrc"
+  --defaults-torrc "${work_dir}/torrc"
+  --SocksPort auto
+  --DataDirectory "${work_dir}/data"
+  --Log "notice file ${work_dir}/log"
+  --__OwningControllerProcess "$$"
+)
+
+# Optionally reuse cached directory consensus to accelerate bootstrap time
+if (( use_cache == 1 )); then
+  cache_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/tor-run"
+  mkdir -p "${cache_dir}" && chmod 700 "${cache_dir}" || exit "${EX_CANTCREAT}"
+  tor_args+=(--CacheDirectory "${cache_dir}")
+fi
+
+# Start the Tor client in the background
+tor "${tor_args[@]}" >"${work_dir}/out" 2>&1 &
+tor_pid=$!
+
+# Poll the notice log until Tor reaches 100% bootstrap or exceeds timeout
+bootstrapped=0
+for (( i = 0; i < timeout; i++ )); do
+  if grep -q 'Bootstrapped 100%' "${work_dir}/log" 2>/dev/null; then
+    bootstrapped=1
+    break
+  fi
+  if ! kill -0 "${tor_pid}" 2>/dev/null; then
+    echo "tor-run: tor exited prematurely" >&2
+    cat "${work_dir}/out" >&2
+    exit "${EX_SOFTWARE}"
+  fi
+  sleep 1
+done
+
+if (( bootstrapped == 0 )); then
+  echo "tor-run: timed out after ${timeout}s waiting for Tor circuit" >&2
+  grep 'Bootstrapped' "${work_dir}/log" 2>/dev/null | tail -n 1 >&2
+  exit "${EX_TEMPFAIL}"
+fi
+
+# Extract the OS-assigned ephemeral SOCKS port from the Tor notice log
+socks_port="$(sed -n 's/.*Socks listener connection (ready) on 127\.0\.0\.1:\([0-9]*\).*/\1/p' "${work_dir}/log" | head -n 1)"
+if [[ -z "${socks_port}" ]]; then
+  echo "tor-run: failed to determine dynamically assigned SOCKS port" >&2
+  exit "${EX_SOFTWARE}"
+fi
+
+# Start from a clean slate: an inherited proxy variable would break torsocks, and
+# an inherited NO_PROXY would send matching hosts around Tor.
+unset ALL_PROXY HTTP_PROXY HTTPS_PROXY NO_PROXY
+unset all_proxy http_proxy https_proxy no_proxy
+
+# Execute the target command; the EXIT trap still cleans up afterwards
+if (( env_only == 1 )); then
+  # socks5h makes the proxy resolve DNS names, so lookups also go through Tor
+  proxy_url="socks5h://127.0.0.1:${socks_port}"
+  ALL_PROXY="${proxy_url}" HTTP_PROXY="${proxy_url}" HTTPS_PROXY="${proxy_url}" \
+    all_proxy="${proxy_url}" http_proxy="${proxy_url}" https_proxy="${proxy_url}" \
+    "$@"
+else
+  torsocks -P "${socks_port}" "$@"
+fi
+exit $?
